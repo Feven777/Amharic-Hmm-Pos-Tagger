@@ -1,0 +1,5 @@
+subset,articles,sentences,tokens,word_types,unique_tags,avg_sentence_length
+train,853,6456,160264,29422,31,24.82
+val,106,772,19243,7135,29,24.93
+test,106,844,20999,7457,29,24.88
+overall,1065,8072,200506,33906,31,24.84

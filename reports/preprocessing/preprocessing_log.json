@@ -1,0 +1,88 @@
+{
+  "input_path": "data/raw/wic.vert.gz",
+  "random_seed": 42,
+  "split_ratios": {
+    "train": 0.8,
+    "val": 0.1,
+    "test": 0.1
+  },
+  "column_mapping": {
+    "word_col": 0,
+    "tag_col": 1,
+    "expected_cols": 3,
+    "ignored_cols": [
+      "col_2_transliteration"
+    ],
+    "extra_col_policy": "drop"
+  },
+  "decisions": {
+    "article_boundaries": "Marked by <doc id=\"...\"> tags (1,065 articles; no closing </doc>).",
+    "sentence_boundaries": "WIC contains no <s>/</s> tags; sentences are segmented on </title>, article boundaries, and sentence-final punctuation tokens ['።', '፧', '?', '!'].",
+    "metadata_tags": "Skipped <dateline ... /> metadata lines (contain no POS-tagged tokens).",
+    "punctuation_policy": "Kept all punctuation tokens with their original WIC POS tags.",
+    "tagset_policy": "Preserved original WIC POS tagset without merging or renaming.",
+    "malformed_policy": "Dropped lines with != 3 tab-separated columns (missing POS tag), empty word/tag fields, or control-character/UTF-8 corruption in word/tag.",
+    "split_granularity": "Article-level 80/10/10 split (no article shared across splits)."
+  },
+  "structural_tag_counts": {
+    "<doc>": 1065,
+    "<title>": 1065,
+    "</title>": 1065,
+    "<dateline/>": 1065
+  },
+  "counts": {
+    "malformed_control_or_utf8_token_dropped": 8,
+    "malformed_empty_word_dropped": 31,
+    "malformed_too_few_columns_dropped": 16,
+    "other_structural_tags_skipped": 1065,
+    "raw_lines_read": 204821,
+    "sentences_closed_by_dropped_punct_boundary": 1,
+    "sentences_closed_by_punctuation": 8057,
+    "sentences_closed_by_tag_title": 14,
+    "utf8_replacement_lines_raw": 8,
+    "valid_tokens_kept": 200506
+  },
+  "summary": [
+    {
+      "subset": "train",
+      "articles": 853,
+      "sentences": 6456,
+      "tokens": 160264,
+      "word_types": 29422,
+      "unique_tags": 31,
+      "avg_sentence_length": 24.82
+    },
+    {
+      "subset": "val",
+      "articles": 106,
+      "sentences": 772,
+      "tokens": 19243,
+      "word_types": 7135,
+      "unique_tags": 29,
+      "avg_sentence_length": 24.93
+    },
+    {
+      "subset": "test",
+      "articles": 106,
+      "sentences": 844,
+      "tokens": 20999,
+      "word_types": 7457,
+      "unique_tags": 29,
+      "avg_sentence_length": 24.88
+    },
+    {
+      "subset": "overall",
+      "articles": 1065,
+      "sentences": 8072,
+      "tokens": 200506,
+      "word_types": 33906,
+      "unique_tags": 31,
+      "avg_sentence_length": 24.84
+    }
+  ],
+  "split_article_counts": {
+    "train": 853,
+    "val": 106,
+    "test": 106
+  }
+}
