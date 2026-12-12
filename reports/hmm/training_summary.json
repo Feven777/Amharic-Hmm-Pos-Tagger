@@ -1,0 +1,13 @@
+{
+  "model_type": "supervised_first_order_hmm",
+  "training_sentences": 6456,
+  "training_tokens_after_rare_word_mapping": 160264,
+  "number_of_tags": 31,
+  "retained_vocabulary_size": 12282,
+  "emission_support_size_including_UNK": 12283,
+  "alpha": 0.1,
+  "rare_word_threshold_k": 1,
+  "training_split_only": true,
+  "test_split_used": false,
+  "validation_split_used_for_counts": false
+}
