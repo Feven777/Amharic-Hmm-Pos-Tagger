@@ -1,0 +1,50 @@
+WIC AND GPAC POS TAGGING ERROR ANALYSIS
+=======================================
+
+For at least five incorrect predictions, inspect the sentence,
+the word, the gold POS tag, and the predicted POS tag.
+
+1. LEXICAL AMBIGUITY
+A word may have different grammatical roles depending on context.
+Improvement: add more contextually varied labelled examples.
+
+2. UNKNOWN WORDS
+A GPAC word may not exist in the WIC training vocabulary.
+Improvement: increase vocabulary coverage and add representative
+Amharic training examples.
+
+3. DOMAIN SHIFT
+GPAC may contain different topics, vocabulary, and writing styles
+from WIC.
+Improvement: add labelled GPAC examples to training data and
+evaluate on a representative development set.
+
+4. RARE POS TAGS
+Some grammatical tags may have very few training examples.
+Improvement: collect more examples and inspect per-tag metrics.
+
+5. FIRST-ORDER HMM LIMITATIONS
+A first-order HMM uses the previous tag and cannot directly model
+long-distance grammatical relationships.
+Improvement: compare with a higher-order HMM or contextual model.
+
+6. PREPROCESSING AND TOKENIZATION
+Different token boundaries, punctuation handling, or normalization
+can cause incorrect predictions.
+Improvement: use the same tokenizer and normalization for WIC
+and GPAC.
+
+7. SMOOTHING
+The alpha parameter changes probabilities for unseen events.
+Improvement: compare alpha values using validation data and select
+the best configuration based on measured performance.
+
+For every selected error, document:
+- Dataset
+- Sentence
+- Word
+- Gold tag
+- Predicted tag
+- Cause
+- Explanation
+- Practical improvement

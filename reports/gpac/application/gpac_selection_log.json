@@ -1,10 +1,10 @@
 {
-  "gpac_path": "data/raw/GPAC.txt",
-  "random_seed": 42,
-  "lines_read": 1,
-  "usable_sentences_in_corpus": 3411910,
-  "sentences_sampled": 1000,
-  "segmentation": "src.preprocessing.tokenizer.split_sentences (after '።', '፧', '?', '!' or newline)",
-  "tokenisation": "src.preprocessing.tokenizer.tokenize (identical to Task 1 / Task 4)",
-  "selection_rules": "3-80 tokens; >= 50% of word tokens contain Ethiopic script; markup tags removed; uniform reservoir sample."
+  "gpac_path": "data\\processed\\gpac_100.txt",
+  "sentences_processed": 100,
+  "maximum_sentences": 100,
+  "minimum_tokens_per_sentence": 3,
+  "maximum_tokens_per_sentence": 80,
+  "minimum_amharic_share": 0.5,
+  "tokenizer": "src.preprocessing.tokenizer.tokenize",
+  "sentence_splitter": "src.preprocessing.tokenizer.split_sentences"
 }
