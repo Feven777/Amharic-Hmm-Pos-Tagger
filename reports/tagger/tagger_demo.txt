@@ -1,0 +1,68 @@
+# Sentence 1
+WORD   TAG     NOTE
+-----  ------  ----------------
+አበበ    N       
+ወደ     PREP    
+ትምህርት  N       
+ቤት     N       
+ሄደ     V       mapped to <UNK:-_->
+።      PUNC    
+[6 tokens, 1 mapped to <UNK>]
+
+# Sentence 2
+WORD   TAG     NOTE
+-----  ------  ----------------
+ኢትዮጵያ  N       
+በአፍሪካ  NP      
+ቀንድ    N       
+ውስጥ    PREP    
+ትገኛለች  V       mapped to <UNK:ት_ች>
+።      PUNC    
+[6 tokens, 1 mapped to <UNK>]
+
+# Sentence 3
+WORD    TAG     NOTE
+------  ------  ----------------
+መንግሥት   N       mapped to <UNK:-_ት>
+አዲስ     ADJ     
+የትምህርት  NP      
+ፖሊሲ     N       
+አወጣ     V       mapped to <UNK:አ_->
+።       PUNC    
+[6 tokens, 2 mapped to <UNK>]
+
+# Sentence 4
+WORD   TAG     NOTE
+-----  ------  ----------------
+እናቴ    VP      mapped to <UNK:እ_->
+ጣፋጭ    N       mapped to <UNK:-_->
+ምግብ    N       
+አዘጋጀች  V       mapped to <UNK:አ_ች>
+።      PUNC    
+[5 tokens, 3 mapped to <UNK>]
+
+# Sentence 5
+WORD    TAG     NOTE
+------  ------  ----------------
+የአዲስ    NP      mapped to <UNK:የ_ስ>
+አበባ     N       
+ከተማ     N       
+አስተዳደር  N       
+አዳዲስ    ADJ     
+መንገዶችን  N       
+እየገነባ   VP      mapped to <UNK:እ_->
+ነው      AUX     
+።       PUNC    
+[9 tokens, 2 mapped to <UNK>]
+
+# Sentence 6
+WORD       TAG     NOTE
+---------  ------  ----------------
+ተማሪዎቹ      N       
+ስማርትፎናቸውን  N       mapped to <UNK:ስ_ን>
+በ2500      NUMCR   mapped to <UNK:NUM>
+ብር         N       
+ገዙ         V       mapped to <UNK:-_->
+።          PUNC    
+[6 tokens, 3 mapped to <UNK>]
+

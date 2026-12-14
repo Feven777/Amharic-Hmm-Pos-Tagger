@@ -1,1083 +1,287 @@
-
 from __future__ import annotations
 
 import argparse
 import csv
 import gzip
-import math
+import json
 import random
 import re
 from collections import Counter
 from pathlib import Path
+from typing import Iterator
 
-from src.preprocessing import load_tsv_sentences
-from src.hmm.train_hmm import (
-    build_model,
-    load_model,
-    save_model,
-)
+from src.evaluate import accuracy, per_tag_metrics, save_confusion
+from src.preprocessing.tokenizer import split_sentences, tokenize
+from src.tagger import AmharicTagger
 
-UNK = "<UNK>"
+APP_DIR = "reports/gpac/application"
+EVAL_DIR = "reports/gpac/evaluation"
+MIN_TOKENS, MAX_TOKENS = 3, 80
+MIN_AMHARIC_SHARE = 0.5  # share of word tokens written in Ethiopic script
+TAG_RE = re.compile(r"<[^>]+>")
+ETHIOPIC_RE = re.compile(r"[\u1200-\u135f]")
 
-# ============================================================
-# 1. CORPUS READING AND SENTENCE EXTRACTION
-# ============================================================
 
-def read_gpac_file(file_path: str) -> str:
-    path = Path(file_path)
-
+# ============================================================ 1. extraction
+def iter_gpac_lines(path: str | Path) -> Iterator[str]:
+    """Stream the raw GPAC file line by line (plain text or .gz), tags stripped."""
+    path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"GPAC corpus not found: {path}")
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = TAG_RE.sub(" ", line)  # drop any XML/HTML markup
+            line = re.sub(r"\s+", " ", line).strip()
+            if line:
+                yield line
 
-    if path.suffix.lower() == ".gz":
-        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as file:
-            text = file.read()
+
+def is_usable(sentence: str) -> bool:
+    toks = tokenize(sentence)
+    if not MIN_TOKENS <= len(toks) <= MAX_TOKENS:
+        return False
+    words = [t for t in toks if any(c.isalnum() for c in t)]
+    if not words:
+        return False
+    amharic = sum(1 for t in words if ETHIOPIC_RE.search(t))
+    return amharic / len(words) >= MIN_AMHARIC_SHARE
+
+
+def extract_sentences(path: str | Path, n: int, seed: int) -> tuple[list[str], dict]:
+    """Segment GPAC with the Task 1 sentence splitter and sample `n` usable sentences.
+
+    Reservoir sampling with a fixed seed -> uniform random sample over the WHOLE
+    file in one streaming pass, reproducible, independent of file order/size.
+    """
+    rng = random.Random(seed)
+    reservoir: list[str] = []
+    seen = 0
+    lines = 0
+    for line in iter_gpac_lines(path):
+        lines += 1
+        for sent in split_sentences(line):
+            if not is_usable(sent):
+                continue
+            seen += 1
+            if len(reservoir) < n:
+                reservoir.append(sent)
+            else:
+                j = rng.randrange(seen)
+                if j < n:
+                    reservoir[j] = sent
+    if len(reservoir) < 500:
+        raise ValueError(f"Only {len(reservoir)} usable sentences found; the assignment needs >= 500.")
+    log = {
+        "gpac_path": str(path), "random_seed": seed, "lines_read": lines,
+        "usable_sentences_in_corpus": seen, "sentences_sampled": len(reservoir),
+        "segmentation": "src.preprocessing.tokenizer.split_sentences (after '።', '፧', '?', '!' or newline)",
+        "tokenisation": "src.preprocessing.tokenizer.tokenize (identical to Task 1 / Task 4)",
+        "selection_rules": f"{MIN_TOKENS}-{MAX_TOKENS} tokens; >= {MIN_AMHARIC_SHARE:.0%} of word tokens "
+                           "contain Ethiopic script; markup tags removed; uniform reservoir sample.",
+    }
+    return reservoir, log
+
+
+# ============================================================ 2. application
+def write_delimited(path: Path, fieldnames, rows, delimiter: str) -> None:
+    # BOM only for CSV (so Excel detects UTF-8); TSV stays plain UTF-8.
+    with path.open("w", encoding="utf-8-sig" if delimiter == "," else "utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=fieldnames, delimiter=delimiter)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def tag_gpac(sentences: list[str], tagger: AmharicTagger, out: Path) -> list[dict]:
+    """Tag with the shared tagger and save the APPLICATION outputs."""
+    out.mkdir(parents=True, exist_ok=True)
+    required, detailed = [], []
+    unknown = Counter()
+    total = unk_total = 0
+    for sid, sentence in enumerate(sentences, 1):
+        for i, (word, tag, symbol, is_unk) in enumerate(tagger.tag_sentence(sentence), 1):
+            required.append({"Sentence ID": sid, "Word": word, "Predicted tag": tag})
+            detailed.append({"Sentence ID": sid, "Token index": i, "Word": word,
+                             "Predicted tag": tag, "Unknown word": is_unk,
+                             "Observation symbol": symbol, "Sentence": sentence})
+            total += 1
+            if is_unk:
+                unk_total += 1
+                unknown[word] += 1
+
+    cols = ["Sentence ID", "Word", "Predicted tag"]  # exactly the columns the spec asks for
+    write_delimited(out / "gpac_tagged.csv", cols, required, ",")
+    write_delimited(out / "gpac_tagged.tsv", cols, required, "\t")
+    write_delimited(out / "gpac_tagged_detailed.tsv", list(detailed[0]), detailed, "\t")
+    with (out / "gpac_unknown_words.csv").open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["word", "frequency"])
+        w.writerows(unknown.most_common())
+
+    m = tagger.model
+    tag_dist = Counter(r["Predicted tag"] for r in required)
+    summary = {
+        "sentences": len(sentences), "tokens": total,
+        "unknown_tokens": unk_total, "unknown_token_share": unk_total / total,
+        "unknown_types": len(unknown), "distinct_types": len({r["Word"] for r in required}),
+        "most_frequent_unknown_words": unknown.most_common(25),
+        "predicted_tag_distribution": tag_dist.most_common(),
+        "model": {"alpha": m.alpha, "k": m.rare_word_threshold, "unk_mode": m.unk_mode, "vocab": len(m.vocabulary)},
+    }
+    (out / "gpac_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"GPAC application: {len(sentences)} sentences, {total:,} tokens, "
+          f"{unk_total:,} unknown ({unk_total / total:.2%}), {len(unknown):,} unknown types")
+    print(f"Saved to {out}")
+    return detailed
+
+
+# ============================================================ 3. manual-evaluation sample
+def prepare_eval(app_dir: Path, eval_dir: Path, n: int, seed: int) -> None:
+    """Draw n sentences from the application output for a human to tag.
+
+    The annotation sheet deliberately has NO predicted tags, so the annotator is
+    not anchored on the model; predictions are stored in a separate file.
+    """
+    detailed = app_dir / "gpac_tagged_detailed.tsv"
+    if not detailed.exists():
+        raise FileNotFoundError(f"{detailed} not found - run the `run` command first.")
+    with detailed.open(encoding="utf-8-sig", newline="") as fh:
+        rows = list(csv.DictReader(fh, delimiter="\t"))
+    ids = sorted({int(r["Sentence ID"]) for r in rows})
+    if len(ids) < n:
+        raise ValueError(f"Need at least {n} sentences, have {len(ids)}")
+    chosen = set(random.Random(seed).sample(ids, n))
+    sample = [r for r in rows if int(r["Sentence ID"]) in chosen]
+
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    cols = ["Sentence ID", "Token index", "Word", "Gold tag"]
+    write_delimited(eval_dir / "manual_annotation.csv", cols,
+                    [{"Sentence ID": r["Sentence ID"], "Token index": r["Token index"],
+                      "Word": r["Word"], "Gold tag": ""} for r in sample], ",")
+    write_delimited(eval_dir / "model_predictions_for_sample.csv",
+                    ["Sentence ID", "Token index", "Word", "Predicted tag", "Unknown word", "Sentence"],
+                    [{k: r[k] for k in ("Sentence ID", "Token index", "Word", "Predicted tag", "Unknown word", "Sentence")}
+                     for r in sample], ",")
+    print(f"Selected {n} sentences ({len(sample)} tokens).")
+    print(f"Annotate the `Gold tag` column of {eval_dir / 'manual_annotation.csv'} using the WIC tagset "
+          "(see reports/preprocessing/tag_inventory.csv), then run the `evaluate` command.")
+
+
+def _read_gold(path: Path, tagset: set[str]) -> dict[tuple[str, str], tuple[str, str]]:
+    gold = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as fh:
+        for line_no, r in enumerate(csv.DictReader(fh), start=2):
+            tag = (r.get("Gold tag") or "").strip()
+            if not tag:
+                raise ValueError(f"{path}:{line_no}: empty `Gold tag` - annotate every token first.")
+            if tag not in tagset:
+                raise ValueError(f"{path}:{line_no}: '{tag}' is not a WIC tag ({sorted(tagset)}).")
+            gold[(r["Sentence ID"], r["Token index"])] = (r["Word"], tag)
+    return gold
+
+
+def cohens_kappa(a: list[str], b: list[str]) -> float:
+    n = len(a)
+    po = sum(x == y for x, y in zip(a, b)) / n
+    ca, cb = Counter(a), Counter(b)
+    pe = sum(ca[t] * cb[t] for t in set(a) | set(b)) / (n * n)
+    return (po - pe) / (1 - pe) if pe < 1 else 1.0
+
+
+def evaluate_manual(eval_dir: Path, tagger: AmharicTagger, annotator: str, second: str | None) -> dict:
+    tagset = set(tagger.model.tags)
+    gold = _read_gold(eval_dir / "manual_annotation.csv", tagset)
+    with (eval_dir / "model_predictions_for_sample.csv").open(encoding="utf-8-sig", newline="") as fh:
+        preds = list(csv.DictReader(fh))
+
+    g, p, unk, rows = [], [], [], []
+    for r in preds:
+        key = (r["Sentence ID"], r["Token index"])
+        if key not in gold:
+            raise ValueError(f"Token {key} missing from the annotation file.")
+        word, tag = gold[key]
+        if word != r["Word"]:
+            raise ValueError(f"Word mismatch at {key}: annotated '{word}' vs predicted '{r['Word']}'.")
+        g.append(tag); p.append(r["Predicted tag"]); unk.append(r["Unknown word"] == "True")
+        rows.append({**r, "Gold tag": tag})
+
+    metrics, macro, weighted = per_tag_metrics(g, p)
+    known = [(a, b) for a, b, u in zip(g, p, unk) if not u]
+    unkn = [(a, b) for a, b, u in zip(g, p, unk) if u]
+    result = {
+        "annotator": annotator,
+        "sentences": len({r["Sentence ID"] for r in preds}), "tokens": len(g),
+        "accuracy": accuracy(g, p),
+        "known_accuracy": accuracy(*zip(*known)) if known else None, "known_tokens": len(known),
+        "unknown_accuracy": accuracy(*zip(*unkn)) if unkn else None, "unknown_tokens": len(unkn),
+        "macro_f1": macro, "weighted_f1": weighted,
+        "macro_f1_note": "macro over tags occurring in gold or predictions of this small sample",
+    }
+    if second:
+        gold2 = _read_gold(Path(second), tagset)
+        keys = [k for k in gold if k in gold2]
+        a1, a2 = [gold[k][1] for k in keys], [gold2[k][1] for k in keys]
+        result["agreement"] = {"second_annotation_file": second, "tokens_compared": len(keys),
+                               "raw_agreement": accuracy(a1, a2), "cohens_kappa": cohens_kappa(a1, a2)}
     else:
-        text = path.read_text(encoding="utf-8", errors="replace")
-
-    # Remove XML/HTML tags if present.
-    text = re.sub(r"<[^>]+>", " ", text)
-
-    # Normalize whitespace without removing sentence boundaries.
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = re.sub(r"[ \t]+", " ", text)
-
-    return text
-
-
-def tokenize(sentence: str) -> list[str]:
-    """
-    Tokenize Amharic words, numbers, English words and punctuation.
-
-    Keep this tokenization consistent with the tokenizer used
-    when preparing the WIC training data.
-    """
-    pattern = (
-        r"[\u1200-\u137F]+"
-        r"|[A-Za-z]+(?:['’-][A-Za-z]+)*"
-        r"|\d+(?:[.,]\d+)*"
-        r"|[።፣፤፥፦፧፨!?.,;:()\[\]{}\"'“”‘’\-]"
-    )
-
-    return re.findall(pattern, sentence)
-
-
-def extract_gpac_sentences(text: str) -> list[str]:
-    """
-    Extract sentences from GPAC.
-
-    Supports:
-    - One sentence per line.
-    - Paragraphs containing multiple sentences.
-    - Amharic sentence punctuation.
-    """
-    sentences = []
-
-    for line in text.splitlines():
-        line = line.strip()
-
-        if not line:
-            continue
-
-        parts = re.split(r"(?<=[።፧!?])\s*", line)
-
-        for part in parts:
-            sentence = part.strip()
-
-            if sentence and tokenize(sentence):
-                sentences.append(sentence)
-
-    return sentences
-
-
-def prepare_gpac(gpac_path: str, minimum: int = 500) -> list[str]:
-    text = read_gpac_file(gpac_path)
-    sentences = extract_gpac_sentences(text)
-
-    if len(sentences) < minimum:
-        raise ValueError(
-            f"Only {len(sentences)} sentences were extracted. "
-            f"The assignment requires at least {minimum}. "
-            "Check the GPAC file format and sentence extraction."
-        )
-
-    print(f"GPAC sentences extracted: {len(sentences)}")
-
-    return sentences
-
-
-# ============================================================
-# 2. LOAD OR TRAIN THE TEAM'S HMM MODEL
-# ============================================================
-
-def get_hmm_model(
-    train_path: str,
-    model_path: str,
-    alpha: float = 0.1,
-    k: int = 1,
-):
-    model_file = Path(model_path)
-
-    if model_file.exists():
-        print(f"Loading trained HMM model: {model_file}")
-        return load_model(model_file)
-
-    print("No saved HMM model found. Training from WIC training data...")
-
-    train_sentences = load_tsv_sentences(train_path)
-
-    model = build_model(
-        train_sentences,
-        alpha=alpha,
-        k=k,
-    )
-
-    save_model(model, model_file)
-
-    print(f"Trained HMM model saved to: {model_file}")
-
-    return model
-
-
-# ============================================================
-# 3. UNKNOWN-WORD MAPPING
-# ============================================================
-
-def map_gpac_tokens(
-    tokens: list[str],
-    vocabulary: set[str],
-) -> tuple[list[str], list[bool]]:
-    """
-    Map GPAC words absent from the retained training vocabulary
-    to the HMM's reserved <UNK> symbol.
-
-    Returns:
-        mapped tokens
-        unknown-word indicators
-    """
-    mapped_tokens = []
-    unknown_flags = []
-
-    for word in tokens:
-        is_unknown = word not in vocabulary
-
-        mapped_tokens.append(UNK if is_unknown else word)
-        unknown_flags.append(is_unknown)
-
-    return mapped_tokens, unknown_flags
-
-
-# ============================================================
-# 4. VITERBI DECODING
-# ============================================================
-
-def viterbi_decode(tokens: list[str], model) -> list[str]:
-    """
-    First-order HMM Viterbi decoding.
-
-    Uses the actual model parameters from src.hmm.train_hmm:
-        model.pi
-        model.transition
-        model.emission_log_probability()
-    """
-    if not tokens:
-        return []
-
-    tags = model.tags
-
-    if not tags:
-        raise ValueError("The trained HMM contains no POS tags.")
-
-    # Initial probabilities.
-    scores = {}
-    backpointers = []
-
-    for tag in tags:
-        initial_probability = model.pi[tag]
-
-        scores[tag] = (
-            math.log(initial_probability)
-            + model.emission_log_probability(tag, tokens[0])
-        )
-
-    # Process remaining words.
-    for position in range(1, len(tokens)):
-        current_scores = {}
-        current_backpointers = {}
-
-        word = tokens[position]
-
-        for current_tag in tags:
-            emission_score = model.emission_log_probability(
-                current_tag,
-                word,
-            )
-
-            best_score = float("-inf")
-            best_previous_tag = None
-
-            for previous_tag in tags:
-                transition_probability = model.transition[
-                    previous_tag
-                ][current_tag]
-
-                score = (
-                    scores[previous_tag]
-                    + math.log(transition_probability)
-                    + emission_score
-                )
-
-                if score > best_score:
-                    best_score = score
-                    best_previous_tag = previous_tag
-
-            current_scores[current_tag] = best_score
-            current_backpointers[current_tag] = best_previous_tag
-
-        scores = current_scores
-        backpointers.append(current_backpointers)
-
-    # Select the best final tag.
-    best_final_tag = max(scores, key=scores.get)
-
-    # Backtrack to recover the best tag sequence.
-    predicted_tags = [best_final_tag]
-    current_tag = best_final_tag
-
-    for pointer in reversed(backpointers):
-        current_tag = pointer[current_tag]
-        predicted_tags.append(current_tag)
-
-    predicted_tags.reverse()
-
-    return predicted_tags
-
-
-# ============================================================
-# 5. AUTOMATICALLY TAG GPAC
-# ============================================================
-
-def tag_gpac(
-    sentences: list[str],
-    model,
-    output_dir: str,
-) -> list[dict]:
-    output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=True)
-
-    vocabulary = set(model.vocabulary)
-
-    tagged_rows = []
-    unknown_counts = Counter()
-
-    total_tokens = 0
-    unknown_tokens = 0
-
-    print("\nApplying integrated HMM tagger to GPAC...")
-
-    for sentence_id, sentence in enumerate(sentences, start=1):
-        original_tokens = tokenize(sentence)
-
-        if not original_tokens:
-            continue
-
-        mapped_tokens, unknown_flags = map_gpac_tokens(
-            original_tokens,
-            vocabulary,
-        )
-
-        predicted_tags = viterbi_decode(
-            mapped_tokens,
-            model,
-        )
-
-        if len(predicted_tags) != len(original_tokens):
-            raise ValueError(
-                f"Prediction length mismatch in sentence {sentence_id}."
-            )
-
-        for token_index, (word, tag, is_unknown) in enumerate(
-            zip(original_tokens, predicted_tags, unknown_flags),
-            start=1,
-        ):
-            total_tokens += 1
-
-            if is_unknown:
-                unknown_tokens += 1
-                unknown_counts[word] += 1
-
-            tagged_rows.append({
-                "sentence_id": sentence_id,
-                "sentence": sentence,
-                "token_index": token_index,
-                "word": word,
-                "predicted_tag": tag,
-                "is_unknown": is_unknown,
-            })
-
-    # Save tagged output as CSV.
-    csv_path = output / "gpac_tagged_output.csv"
-
-    fields = [
-        "sentence_id",
-        "sentence",
-        "token_index",
-        "word",
-        "predicted_tag",
-        "is_unknown",
-    ]
-
-    with csv_path.open(
-        "w",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        writer = csv.DictWriter(file, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(tagged_rows)
-
-    # Save tagged output as TSV too.
-    tsv_path = output / "gpac_tagged_output.tsv"
-
-    with tsv_path.open(
-        "w",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        writer = csv.DictWriter(
-            file,
-            fieldnames=fields,
-            delimiter="\t",
-        )
-        writer.writeheader()
-        writer.writerows(tagged_rows)
-
-    # Save unknown-word examples and frequencies.
-    unknown_path = output / "gpac_unknown_words.csv"
-
-    with unknown_path.open(
-        "w",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        writer = csv.writer(file)
-        writer.writerow(["word", "frequency"])
-
-        for word, frequency in unknown_counts.most_common():
-            writer.writerow([word, frequency])
-
-    unknown_percentage = (
-        (unknown_tokens / total_tokens) * 100
-        if total_tokens else 0.0
-    )
-
-    # Save summary.
-    summary_path = output / "gpac_summary.txt"
-
-    with summary_path.open("w", encoding="utf-8") as file:
-        file.write("GPAC APPLICATION SUMMARY\n")
-        file.write("========================\n")
-        file.write(f"Sentences processed: {len(sentences)}\n")
-        file.write(f"Total tokens: {total_tokens}\n")
-        file.write(f"Known tokens: {total_tokens - unknown_tokens}\n")
-        file.write(f"Unknown tokens: {unknown_tokens}\n")
-        file.write(f"Unique unknown words: {len(unknown_counts)}\n")
-        file.write(
-            f"Unknown-word percentage: {unknown_percentage:.2f}%\n"
-        )
-        file.write(f"HMM alpha: {model.alpha}\n")
-        file.write(f"Rare-word threshold k: {model.rare_word_threshold}\n")
-        file.write(f"Training vocabulary size: {len(vocabulary)}\n")
-
-    print("\n========== GPAC TAGGING RESULTS ==========")
-    print(f"Sentences: {len(sentences)}")
-    print(f"Tokens: {total_tokens}")
-    print(f"Unknown tokens: {unknown_tokens}")
-    print(f"Unique unknown words: {len(unknown_counts)}")
-    print(f"Unknown-word percentage: {unknown_percentage:.2f}%")
-
-    print("\nSaved:")
-    print(csv_path)
-    print(tsv_path)
-    print(unknown_path)
-    print(summary_path)
-
-    return tagged_rows
-
-
-# ============================================================
-# 6. CREATE MANUAL ANNOTATION TEMPLATE
-# ============================================================
-
-def create_manual_annotation(
-    sentences: list[str],
-    tagged_rows: list[dict],
-    output_dir: str,
-    sample_size: int = 20,
-):
-    """
-    Randomly selects at least 20 GPAC sentences.
-
-    The gold_tag column is left empty for manual annotation.
-    Every token in each selected sentence gets its own row.
-    """
-    if len(sentences) < sample_size:
-        raise ValueError(
-            f"At least {sample_size} sentences are required for annotation."
-        )
-
-    random.seed(42)
-
-    selected_ids = set(
-        random.sample(
-            range(1, len(sentences) + 1),
-            sample_size,
-        )
-    )
-
-    manual_rows = [
-        row for row in tagged_rows
-        if row["sentence_id"] in selected_ids
-    ]
-
-    output_path = Path(output_dir) / "gpac_manual_annotation.csv"
-
-    fields = [
-        "sentence_id",
-        "sentence",
-        "token_index",
-        "word",
-        "predicted_tag",
-        "is_unknown",
-        "gold_tag",
-    ]
-
-    with output_path.open(
-        "w",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        writer = csv.DictWriter(file, fieldnames=fields)
-        writer.writeheader()
-
-        for row in manual_rows:
-            writer.writerow({
-                **row,
-                "gold_tag": "",
-            })
-
-    print("\n========== MANUAL ANNOTATION ==========")
-    print(f"Selected sentences: {sample_size}")
-    print(f"Token rows to annotate: {len(manual_rows)}")
-    print(f"Annotation file: {output_path}")
-    print("Fill in the gold_tag column with the correct POS labels.")
-
-
-# ============================================================
-# 7. MANUAL EVALUATION
-# ============================================================
-
-def evaluate_manual(
-    manual_file: str,
-    output_dir: str,
-):
-    """
-    Compares model predictions against manually supplied gold tags.
-    Calculates accuracy, precision, recall, F1 and confusion matrix.
-    """
-    rows = []
-
-    with open(
-        manual_file,
-        "r",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        reader = csv.DictReader(file)
-
-        for row in reader:
-            gold = row.get("gold_tag", "").strip()
-            predicted = row.get("predicted_tag", "").strip()
-
-            if gold and predicted:
-                rows.append(row)
-
-    if not rows:
-        raise ValueError(
-            "No completed annotations found. "
-            "Fill in the gold_tag column first."
-        )
-
-    gold_tags = [row["gold_tag"].strip() for row in rows]
-    predicted_tags = [row["predicted_tag"].strip() for row in rows]
-
-    total = len(rows)
-
-    correct = sum(
-        gold == predicted
-        for gold, predicted in zip(gold_tags, predicted_tags)
-    )
-
-    accuracy = correct / total
-
-    all_tags = sorted(set(gold_tags) | set(predicted_tags))
-
-    metrics = []
-
-    for tag in all_tags:
-        true_positive = sum(
-            gold == tag and predicted == tag
-            for gold, predicted in zip(gold_tags, predicted_tags)
-        )
-
-        false_positive = sum(
-            gold != tag and predicted == tag
-            for gold, predicted in zip(gold_tags, predicted_tags)
-        )
-
-        false_negative = sum(
-            gold == tag and predicted != tag
-            for gold, predicted in zip(gold_tags, predicted_tags)
-        )
-
-        precision = (
-            true_positive / (true_positive + false_positive)
-            if true_positive + false_positive else 0.0
-        )
-
-        recall = (
-            true_positive / (true_positive + false_negative)
-            if true_positive + false_negative else 0.0
-        )
-
-        f1 = (
-            2 * precision * recall / (precision + recall)
-            if precision + recall else 0.0
-        )
-
-        support = gold_tags.count(tag)
-
-        metrics.append({
-            "tag": tag,
-            "precision": precision,
-            "recall": recall,
-            "f1": f1,
-            "support": support,
-        })
-
-    macro_f1 = (
-        sum(item["f1"] for item in metrics) / len(metrics)
-        if metrics else 0.0
-    )
-
-    output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=True)
-
-    # Save per-tag metrics.
-    metrics_path = output / "gpac_evaluation_metrics.csv"
-
-    with metrics_path.open(
-        "w",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        writer = csv.DictWriter(
-            file,
-            fieldnames=[
-                "tag",
-                "precision",
-                "recall",
-                "f1",
-                "support",
-            ],
-        )
-        writer.writeheader()
-        writer.writerows(metrics)
-
-    # Save confusion matrix.
-    confusion = Counter(
-        zip(gold_tags, predicted_tags)
-    )
-
-    confusion_path = output / "gpac_confusion_matrix.csv"
-
-    with confusion_path.open(
-        "w",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        writer = csv.writer(file)
-        writer.writerow(["gold/predicted", *all_tags])
-
-        for gold in all_tags:
-            writer.writerow([
-                gold,
-                *[
-                    confusion[(gold, predicted)]
-                    for predicted in all_tags
-                ],
-            ])
-
-    # Save individual incorrect predictions.
-    errors_path = output / "gpac_manual_errors.csv"
-
-    with errors_path.open(
-        "w",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        fields = [
-            "sentence_id",
-            "sentence",
-            "word",
-            "is_unknown",
-            "gold_tag",
-            "predicted_tag",
-            "possible_cause",
-            "explanation",
-            "suggested_improvement",
-        ]
-
-        writer = csv.DictWriter(file, fieldnames=fields)
-        writer.writeheader()
-
-        for row in rows:
-            if row["gold_tag"].strip() != row["predicted_tag"].strip():
-                is_unknown = row.get("is_unknown", "").strip().lower()
-
-                possible_cause = (
-                    "Unknown word / vocabulary coverage"
-                    if is_unknown in ("true", "1", "yes")
-                    else "Needs manual investigation"
-                )
-
-                writer.writerow({
-                    "sentence_id": row["sentence_id"],
-                    "sentence": row["sentence"],
-                    "word": row["word"],
-                    "is_unknown": row.get("is_unknown", ""),
-                    "gold_tag": row["gold_tag"],
-                    "predicted_tag": row["predicted_tag"],
-                    "possible_cause": possible_cause,
-                    "explanation": "",
-                    "suggested_improvement": "",
-                })
-
-    print("\n========== GPAC MANUAL EVALUATION ==========")
-    print(f"Evaluated tokens: {total}")
-    print(f"Correct predictions: {correct}")
-    print(f"Incorrect predictions: {total - correct}")
-    print(f"Accuracy: {accuracy * 100:.2f}%")
-    print(f"Macro F1: {macro_f1:.4f}")
-
-    print("\nPer-tag metrics:")
-
-    for item in metrics:
-        print(
-            f"{item['tag']}: "
-            f"Precision={item['precision']:.3f}, "
-            f"Recall={item['recall']:.3f}, "
-            f"F1={item['f1']:.3f}, "
-            f"Support={item['support']}"
-        )
-
-    print("\nSaved:")
-    print(metrics_path)
-    print(confusion_path)
-    print(errors_path)
-
-
-# ============================================================
-# 8. WIC AND GPAC ERROR ANALYSIS
-# ============================================================
-
-def read_error_file(file_path: str, source: str) -> list[dict]:
-    """
-    Reads an evaluated WIC or GPAC CSV/TSV file.
-
-    Required columns:
-        sentence_id
-        sentence
-        word
-        gold_tag
-        predicted_tag
-
-    Only incorrect predictions are returned.
-    """
-    path = Path(file_path)
-
-    if not path.exists():
-        raise FileNotFoundError(f"Error file not found: {path}")
-
-    delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
-
-    errors = []
-
-    with path.open(
-        "r",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        reader = csv.DictReader(file, delimiter=delimiter)
-
-        required = {
-            "sentence_id",
-            "sentence",
-            "word",
-            "gold_tag",
-            "predicted_tag",
-        }
-
-        available = set(reader.fieldnames or [])
-
-        if not required.issubset(available):
-            raise ValueError(
-                f"{path} must contain these columns: "
-                + ", ".join(sorted(required))
-            )
-
-        for row in reader:
-            gold = row["gold_tag"].strip()
-            predicted = row["predicted_tag"].strip()
-
-            if gold and predicted and gold != predicted:
-                errors.append({
-                    "source": source,
-                    "sentence_id": row["sentence_id"],
-                    "sentence": row["sentence"],
-                    "word": row["word"],
-                    "gold_tag": gold,
-                    "predicted_tag": predicted,
-                    "possible_cause": "",
-                    "explanation": "",
-                    "suggested_improvement": "",
-                })
-
-    return errors
-
-
-def create_error_analysis(
-    gpac_error_file: str,
-    wic_error_file: str,
-    output_dir: str,
-):
-    """
-    Selects up to five incorrect examples from each dataset.
-    The explanation and improvement columns are completed manually.
-    """
-    gpac_errors = read_error_file(
-        gpac_error_file,
-        "GPAC",
-    )
-
-    wic_errors = read_error_file(
-        wic_error_file,
-        "WIC",
-    )
-
-    selected_errors = (
-        wic_errors[:5]
-        + gpac_errors[:5]
-    )
-
-    if len(selected_errors) < 5:
-        print(
-            "WARNING: Fewer than five errors were found. "
-            "Check that both input files contain completed gold tags."
-        )
-
-    output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=True)
-
-    error_path = output / "wic_gpac_error_analysis.csv"
-
-    fields = [
-        "source",
-        "sentence_id",
-        "sentence",
-        "word",
-        "gold_tag",
-        "predicted_tag",
-        "possible_cause",
-        "explanation",
-        "suggested_improvement",
-    ]
-
-    with error_path.open(
-        "w",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
-        writer = csv.DictWriter(file, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(selected_errors)
-
-    print("\n========== WIC AND GPAC ERROR ANALYSIS ==========")
-    print(f"WIC errors available: {len(wic_errors)}")
-    print(f"GPAC errors available: {len(gpac_errors)}")
-    print(f"Examples selected: {len(selected_errors)}")
-    print(f"Saved to: {error_path}")
-
-    print("\nComplete the cause, explanation, and improvement columns.")
-
-
-# ============================================================
-# 9. ERROR ANALYSIS GUIDE AND IMPROVEMENTS
-# ============================================================
-
-def create_error_analysis_guide(output_dir: str):
-    output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=True)
-
-    guide_path = output / "error_analysis_guide.txt"
-
-    content = """
-WIC AND GPAC POS TAGGING ERROR ANALYSIS
-=======================================
-
-For each incorrect prediction, inspect the sentence and compare
-the gold POS tag with the predicted POS tag.
-
-1. LEXICAL AMBIGUITY
-Cause:
-A word can have different grammatical roles depending on its context.
-
-Improvement:
-Use more context during prediction and add representative
-examples of ambiguous words to the training data.
-
-2. UNKNOWN WORDS
-Cause:
-A GPAC word may not appear in the retained WIC training vocabulary.
-It is therefore mapped to <UNK>.
-
-Improvement:
-Increase training vocabulary coverage, add more Amharic training
-data, and investigate whether morphological normalization helps.
-
-3. DOMAIN SHIFT
-Cause:
-WIC and GPAC may contain different topics, vocabulary, writing
-styles, or sentence structures.
-
-Improvement:
-Add manually labelled GPAC examples to the training data and
-evaluate on a representative GPAC development set.
-
-4. RARE POS TAGS
-Cause:
-Some POS tags may have few examples in the WIC training data.
-
-Improvement:
-Collect more examples for underrepresented tags and examine
-per-tag precision, recall, and F1.
-
-5. FIRST-ORDER HMM LIMITATIONS
-Cause:
-A first-order HMM considers the previous POS tag, not the full
-sentence context. Long-distance grammatical relationships
-may therefore be missed.
-
-Improvement:
-Compare with a higher-order HMM or a contextual sequence model.
-
-6. PREPROCESSING AND TOKENIZATION
-Cause:
-Different tokenization, punctuation handling, spelling variants,
-or normalization between WIC and GPAC can cause mismatches.
-
-Improvement:
-Use the same preprocessing and tokenization rules for both
-datasets. Inspect incorrect token boundaries.
-
-7. SMOOTHING
-Cause:
-Add-alpha smoothing assigns probability to unseen events.
-The selected alpha value can affect transition and emission
-probabilities.
-
-Improvement:
-Compare alpha values such as 1.0, 0.1, and 0.01 using validation
-data, and select the setting based on measured performance.
-
-REPORTING:
-For at least five errors, include:
-- Dataset (WIC or GPAC)
-- Sentence
-- Word
-- Gold POS tag
-- Predicted POS tag
-- Cause of the error
-- Explanation
-- Practical improvement
-"""
-
-    guide_path.write_text(content.strip(), encoding="utf-8")
-
-    print(f"Error analysis guide saved to: {guide_path}")
-
-
-# ============================================================
-# 10. COMMAND-LINE INTERFACE
-# ============================================================
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="Member 5: GPAC Application and Error Analysis"
-    )
-
-    subparsers = parser.add_subparsers(
-        dest="command",
-        required=True,
-    )
-
-    # --------------------------------------------------------
-    # RUN: extract GPAC, tag it, calculate unknown words,
-    # and create the 20-sentence annotation template.
-    # --------------------------------------------------------
-
-    run_parser = subparsers.add_parser(
-        "run",
-        help="Extract and automatically tag GPAC sentences",
-    )
-
-    run_parser.add_argument(
-        "--gpac",
-        required=True,
-        help="Path to the raw GPAC corpus",
-    )
-
-    run_parser.add_argument(
-    "--train",
-    default="data/processed/train.tsv",
-)
-
-    run_parser.add_argument(
-    "--model",
-    default="models/hmm_model.json",
-   )
-
-    run_parser.add_argument(
-    "--output",
-    default="reports/gpac",
-)
-
-    run_parser.add_argument(
-        "--minimum",
-        type=int,
-        default=500,
-    )
-
-    run_parser.add_argument(
-        "--alpha",
-        type=float,
-        default=0.1,
-    )
-
-    run_parser.add_argument(
-        "--k",
-        type=int,
-        choices=[1, 2],
-        default=1,
-    )
-
-    run_parser.add_argument(
-        "--sample-size",
-        type=int,
-        default=20,
-    )
-
-    # --------------------------------------------------------
-    # EVALUATE: compare manual gold tags with predictions.
-    # --------------------------------------------------------
-
-    eval_parser = subparsers.add_parser(
-        "evaluate",
-        help="Evaluate manually annotated GPAC sentences",
-    )
-
-    eval_parser.add_argument(
-        "--manual",
-        default="reports/gpac/gpac_manual_annotation.csv",
-    )
-
-    eval_parser.add_argument(
-        "--output",
-        default="reports/gpac",
-    )
-
-    # --------------------------------------------------------
-    # ERRORS: combine WIC and GPAC incorrect predictions.
-    # --------------------------------------------------------
-
-    error_parser = subparsers.add_parser(
-        "errors",
-        help="Create WIC and GPAC error analysis",
-    )
-
-    error_parser.add_argument(
-        "--gpac-errors",
-        default="reports/gpac/gpac_manual_errors.csv",
-    )
-
-    error_parser.add_argument(
-        "--wic-errors",
-        required=True,
-        help="WIC evaluation CSV or TSV with gold and predicted tags",
-    )
-
-    error_parser.add_argument(
-        "--output",
-        default="reports/gpac",
-    )
-
-    args = parser.parse_args()
-
-    if args.command == "run":
-
-        sentences = prepare_gpac(
-            args.gpac,
-            minimum=args.minimum,
-        )
-
-        model = get_hmm_model(
-            train_path=args.train,
-            model_path=args.model,
-            alpha=args.alpha,
-            k=args.k,
-        )
-
-        tagged_rows = tag_gpac(
-            sentences=sentences,
-            model=model,
-            output_dir=args.output,
-        )
-
-        create_manual_annotation(
-            sentences=sentences,
-            tagged_rows=tagged_rows,
-            output_dir=args.output,
-            sample_size=args.sample_size,
-        )
-
-        create_error_analysis_guide(args.output)
-
-        print("\nGPAC application completed successfully.")
-
-    elif args.command == "evaluate":
-
-        evaluate_manual(
-            manual_file=args.manual,
-            output_dir=args.output,
-        )
-
-    elif args.command == "errors":
-
-        create_error_analysis(
-            gpac_error_file=args.gpac_errors,
-            wic_error_file=args.wic_errors,
-            output_dir=args.output,
-        )
+        result["agreement"] = "No second annotator supplied - state this limitation in the report."
+
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    with (eval_dir / "gpac_per_tag_metrics.csv").open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(metrics[0]))
+        w.writeheader()
+        w.writerows(metrics)
+    write_delimited(eval_dir / "gpac_manual_errors.csv",
+                    ["Sentence ID", "Token index", "Word", "Gold tag", "Predicted tag", "Unknown word", "Sentence"],
+                    [{k: r[k] for k in ("Sentence ID", "Token index", "Word", "Gold tag", "Predicted tag", "Unknown word", "Sentence")}
+                     for r in rows if r["Gold tag"] != r["Predicted tag"]], ",")
+    save_confusion(g, p, eval_dir)
+    (eval_dir / "gpac_evaluation_summary.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"GPAC manual sample ({result['sentences']} sentences, {result['tokens']} tokens, annotator: {annotator})")
+    print(f"  accuracy {result['accuracy']:.4f}   macro F1 {macro:.4f}   weighted F1 {weighted:.4f}")
+    return result
+
+
+# ============================================================ CLI
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    r = sub.add_parser("run", help="APPLICATION: extract and automatically tag GPAC sentences")
+    r.add_argument("--gpac", required=True, help="raw GPAC text file (.txt or .gz)")
+    r.add_argument("--model", default="models/hmm_model.json")
+    r.add_argument("--output", default=APP_DIR)
+    r.add_argument("--n-sentences", type=int, default=1000, help="sample size (>= 500)")
+    r.add_argument("--seed", type=int, default=42)
+
+    e = sub.add_parser("prepare-eval", help="EVALUATION: draw the sentences a human must tag")
+    e.add_argument("--app-dir", default=APP_DIR)
+    e.add_argument("--output", default=EVAL_DIR)
+    e.add_argument("--sample-size", type=int, default=20, help="at least 20")
+    e.add_argument("--seed", type=int, default=42)
+
+    v = sub.add_parser("evaluate", help="EVALUATION: compare predictions with the manual tags")
+    v.add_argument("--model", default="models/hmm_model.json")
+    v.add_argument("--eval-dir", default=EVAL_DIR)
+    v.add_argument("--annotator", required=True, help="who annotated (reported in the summary)")
+    v.add_argument("--second", help="second annotator's file (same format) for an agreement check")
+
+    a = ap.parse_args()
+    if a.command == "run":
+        if a.n_sentences < 500:
+            ap.error("--n-sentences must be >= 500 (spec Task 6)")
+        sentences, log = extract_sentences(a.gpac, a.n_sentences, a.seed)
+        Path(a.output).mkdir(parents=True, exist_ok=True)
+        (Path(a.output) / "gpac_selection_log.json").write_text(
+            json.dumps(log, ensure_ascii=False, indent=2), encoding="utf-8")
+        tag_gpac(sentences, AmharicTagger(a.model), Path(a.output))
+    elif a.command == "prepare-eval":
+        if a.sample_size < 20:
+            ap.error("--sample-size must be >= 20 (spec Task 6)")
+        prepare_eval(Path(a.app_dir), Path(a.output), a.sample_size, a.seed)
+    else:
+        evaluate_manual(Path(a.eval_dir), AmharicTagger(a.model), a.annotator, a.second)
 
 
 if __name__ == "__main__":
