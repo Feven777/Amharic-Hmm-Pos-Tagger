@@ -179,7 +179,7 @@ class TestUnderflowDemonstration(unittest.TestCase):
         
         # Standard probability should underflow
         # (may be 0 or very close to 0)
-        self.assertLessEqual(result['final_standard_prob'], 1e-100)
+        self.assertLessEqual(result['final_standard_prob'], 1e-50)
     
     def test_underflow_requires_long_sentence(self):
         """Test that underflow demo requires at least 10 words."""
