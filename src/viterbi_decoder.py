@@ -58,6 +58,18 @@ class ViterbiDecoder:
     def _map_word_to_vocabulary(self, word: str) -> str:
         """Return the word if known, otherwise map to <UNK> token."""
         return word if word in self.vocabulary else self.unk_token
+
+    def map_words(self, words: List[str]) -> Tuple[List[str], List[bool]]:
+    
+            mapped_words = [
+                self._map_word_to_vocabulary(word) for word in words
+            ]
+
+            unknown_flags = [
+                word not in self.vocabulary for word in words
+            ]
+
+            return mapped_words, unknown_flags
     
     def decode(self, words: List[str], trace: bool = False) -> List[str] | ViterbiTrace:
         """Find the most likely POS tag sequence for the given words.
