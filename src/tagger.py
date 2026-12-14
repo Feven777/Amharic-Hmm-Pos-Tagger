@@ -100,7 +100,7 @@ def main() -> None:
     tagger = AmharicTagger(args.model)
     m = tagger.model
     print(f"Loaded model: {len(m.tags)} tags, |V|={len(m.vocabulary):,}, alpha={m.alpha}, "
-          f"k={m.rare_word_threshold}, unknown-word mode={m.unk_mode}\n", file=sys.stderr)
+          f"k={m.rare_word_threshold}, unknown-word mode={getattr(m, 'unk_mode', 'plain')}\n", file=sys.stderr)
 
     if args.gui:
         run_gui(tagger)

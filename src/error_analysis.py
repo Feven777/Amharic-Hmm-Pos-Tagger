@@ -93,6 +93,7 @@ def main() -> None:
 
     n_err = len(errors)
     by_cause = Counter(r["cause"] for r in errors)
+    error_denominator = max(n_err, 1)
     rare = [r for r in errors if r["rare_gold_tag"]]
     pairs = Counter((r["gold_tag"], r["predicted_tag"]) for r in errors)
 
@@ -102,8 +103,8 @@ def main() -> None:
           "(training-set statistics), one primary cause per token.\n",
           "## 1. Errors by primary cause\n", "| Cause | Errors | Share |", "|---|---|---|"]
     for c in CAUSES:
-        md.append(f"| {c} | {by_cause[c]:,} | {by_cause[c] / n_err:.1%} |")
-    md.append(f"\nRare-tag overlay: {len(rare):,} errors ({len(rare) / n_err:.1%}) have a gold tag with fewer than "
+        md.append(f"| {c} | {by_cause[c]:,} | {by_cause[c] / error_denominator:.1%} |")
+    md.append(f"\nRare-tag overlay: {len(rare):,} errors ({len(rare) / error_denominator:.1%}) have a gold tag with fewer than "
               f"{RARE_TAG_TRAIN} training tokens.\n")
 
     md.append("## 2. Analysed examples\n")
@@ -145,22 +146,23 @@ def main() -> None:
         with open(args.grid, encoding="utf-8-sig", newline="") as fh:
             grid = list(csv.DictReader(fh))
         md.append("Validation accuracy from Task 2 (`" + args.grid + "`):\n")
-        md.append("| unknown-word mode | k | alpha=1 | alpha=0.1 | alpha=0.01 |\n|---|---|---|---|---|")
-        for mode in ("plain", "classes"):
-            for kk in ("1", "2"):
-                cells = {r["alpha"]: r["validation_accuracy"] for r in grid if r.get("unk_mode") == mode and r["k"] == kk}
-                md.append(f"| {mode} | {kk} | {cells.get('1.0', '-')} | {cells.get('0.1', '-')} | {cells.get('0.01', '-')} |")
-        md.append("\nLarge alpha flattens B: rare-but-informative events get too much mass relative to counts, "
-                  "which hurts known words most; small alpha trusts the counts. The best alpha is the smallest one tried, "
-                  "so an even smaller value (or a better back-off such as interpolation) might help slightly. "
-                  "Surface-based unknown-word classes gave the largest single gain.\n")
+        md.append("| k | alpha=1 | alpha=0.1 | alpha=0.01 |\\n|---|---|---|---|")
+        for kk in ("1", "2"):
+            cells = {str(r["alpha"]): r["validation_accuracy"] for r in grid if r["k"] == kk}
+            md.append(f"| {kk} | {cells.get('1.0', '-')} | {cells.get('0.1', '-')} | {cells.get('0.01', '-')} |")
+        md.append("\\nSelect alpha and k only from measured validation results; do not infer a best setting without the grid.\\n")
 
     md.append("## 5. Domain shift (WIC news -> GPAC)\n")
     gs = Path(args.gpac_summary)
     if gs.exists():
         s = json.loads(gs.read_text(encoding="utf-8"))
-        md.append(f"On the GPAC application sample {s['unknown_token_share']:.1%} of tokens are unknown to the model "
-                  f"(WIC test: see evaluation summary), i.e. a vocabulary/domain mismatch drives GPAC errors.\n")
+        unknown_percentage = float(s.get("unknown_word_percentage", 0.0))
+        md.append(
+            f"On the GPAC application sample {unknown_percentage:.2f}% of tokens are unknown "
+            "to the WIC-trained model. This is evidence of vocabulary/domain mismatch, "
+            "but individual GPAC errors should be inspected before assigning domain shift "
+            "as their cause.\n"
+        )
     else:
         md.append("GPAC output was not available when this report was generated; re-run `python run_all.py --gpac <file>` "
                   "and then `python -m src.error_analysis` to fill this section from the GPAC unknown-word share and manual errors.\n")
@@ -190,10 +192,10 @@ def main() -> None:
         w = csv.writer(fh)
         w.writerow(["cause", "errors", "share"])
         for c in CAUSES:
-            w.writerow([c, by_cause[c], f"{by_cause[c] / n_err:.4f}"])
+            w.writerow([c, by_cause[c], f"{by_cause[c] / error_denominator:.4f}"])
     print(f"Error analysis written to {out}  ({n_err:,} errors)")
     for c in CAUSES:
-        print(f"  {c:70s} {by_cause[c]:5d} {by_cause[c] / n_err:6.1%}")
+        print(f"  {c:70s} {by_cause[c]:5d} {by_cause[c] / error_denominator:6.1%}")
 
 
 if __name__ == "__main__":

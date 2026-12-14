@@ -14,8 +14,17 @@ from src.viterbi_decoder import ViterbiDecoder
 
 
 # --------------------------------------------------------------------------- metrics
-def per_tag_metrics(gold: list[str], pred: list[str]) -> tuple[list[dict], float, float]:
-    labels = sorted(set(gold) | set(pred))
+def per_tag_metrics(
+    gold: list[str], pred: list[str], labels: list[str] | None = None
+) -> tuple[list[dict], float, float]:
+    if len(gold) != len(pred):
+        raise ValueError("Gold and predicted sequences must have equal lengths.")
+    labels = sorted(set(gold) | set(pred)) if labels is None else list(labels)
+    if not labels:
+        return [], 0.0, 0.0
+    unexpected = (set(gold) | set(pred)) - set(labels)
+    if unexpected:
+        raise ValueError(f"Labels missing from supplied tag inventory: {sorted(unexpected)}")
     tp, fp, fn = Counter(), Counter(), Counter()
     for g, p in zip(gold, pred):
         if g == p:
@@ -36,6 +45,8 @@ def per_tag_metrics(gold: list[str], pred: list[str]) -> tuple[list[dict], float
 
 
 def accuracy(gold, pred) -> float:
+    if len(gold) != len(pred):
+        raise ValueError("Gold and predicted sequences must have equal lengths.")
     return sum(g == p for g, p in zip(gold, pred)) / len(gold) if gold else 0.0
 
 
@@ -43,13 +54,17 @@ def accuracy(gold, pred) -> float:
 class MostFrequentTagBaseline:
     """Known word -> its most frequent TRAIN tag; unknown word -> most frequent tag overall."""
 
-    def __init__(self, train_sentences):
+    def __init__(self, train_sentences, retained_vocabulary=None):
         by_word = defaultdict(Counter)
         overall = Counter()
+        retained = set(retained_vocabulary) if retained_vocabulary is not None else None
         for words, tags in train_sentences:
             for w, t in zip(words, tags):
-                by_word[w][t] += 1
                 overall[t] += 1
+                # Match the HMM retained vocabulary. Words mapped to <UNK>
+                # by the HMM use the baseline's global most-frequent tag too.
+                if retained is None or w in retained:
+                    by_word[w][t] += 1
         # deterministic tie-break: highest count, then alphabetical tag
         self.best = {w: min(c, key=lambda t: (-c[t], t)) for w, c in by_word.items()}
         self.default = min(overall, key=lambda t: (-overall[t], t))
@@ -67,8 +82,12 @@ def confusion_matrix(gold, pred, labels):
     return m
 
 
-def save_confusion(gold, pred, out: Path):
-    labels = sorted(set(gold) | set(pred))
+def save_confusion(gold, pred, out: Path, labels: list[str] | None = None):
+    if len(gold) != len(pred):
+        raise ValueError("Gold and predicted sequences must have equal lengths.")
+    labels = sorted(set(gold) | set(pred)) if labels is None else list(labels)
+    if not labels:
+        raise ValueError("Cannot create a confusion matrix without labels.")
     counts = confusion_matrix(gold, pred, labels)
     row_sums = counts.sum(axis=1, keepdims=True)
     norm = np.divide(counts, row_sums, out=np.zeros(counts.shape), where=row_sums > 0)
@@ -91,7 +110,8 @@ def save_confusion(gold, pred, out: Path):
              "share_of_gold_tag": c / int(counts[labels.index(g)].sum())}
             for r, ((g, p), c) in enumerate(pairs.most_common(5), 1)]
     with (out / "top5_confusions.csv").open("w", encoding="utf-8-sig", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=list(top5[0]))
+        fields = ["rank", "gold_tag", "predicted_tag", "count", "share_of_gold_tag"]
+        w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
         w.writerows(top5)
 
@@ -128,7 +148,7 @@ def main() -> None:
 
     model = load_model(args.model)
     decoder = ViterbiDecoder(model)
-    baseline = MostFrequentTagBaseline(load_tsv_sentences(args.train))
+    baseline = MostFrequentTagBaseline(load_tsv_sentences(args.train), retained_vocabulary=model.vocabulary)
     test = load_tsv_sentences(args.test)
 
     g_all, p_all, u_all = [], [], []
@@ -159,8 +179,8 @@ def main() -> None:
         n = [(g, p) for g, p, u in zip(gold, pred, unk) if u]
         return (accuracy(*zip(*k)) if k else 0.0, len(k), accuracy(*zip(*n)) if n else 0.0, len(n))
 
-    rows, macro, weighted = per_tag_metrics(g_all, p_all)
-    brows, bmacro, bweighted = per_tag_metrics(g_all, b_all)
+    rows, macro, weighted = per_tag_metrics(g_all, p_all, model.tags)
+    brows, bmacro, bweighted = per_tag_metrics(g_all, b_all, model.tags)
     h_known, h_nk, h_unk, h_nu = split_acc(g_all, p_all, u_all)
     b_known, b_nk, b_unk, b_nu = split_acc(g_all, b_all, bu_all)
 
@@ -189,10 +209,10 @@ def main() -> None:
         w.writeheader()
         w.writerows([{k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()} for r in comparison])
 
-    top5 = save_confusion(g_all, p_all, out)
+    top5 = save_confusion(g_all, p_all, out, labels=model.tags)
 
     summary = {
-        "model": {"alpha": model.alpha, "k": model.rare_word_threshold, "unk_mode": model.unk_mode},
+        "model": {"alpha": model.alpha, "k": model.rare_word_threshold, "unk_mode": getattr(model, "unk_mode", "plain")},
         "test_sentences": len(test),
         "test_tokens": len(g_all),
         "hmm": {"accuracy": comparison[1]["accuracy"],
@@ -204,8 +224,8 @@ def main() -> None:
                      "unknown_tokens": b_nu, "unknown_accuracy": b_unk,
                      "macro_f1": bmacro, "weighted_f1": bweighted},
         "top5_confusions": top5,
-        "note": "Known/unknown for the HMM = in/out of the retained vocabulary (words with "
-                "train frequency <= k are UNK). For the baseline = seen / never seen in train.",
+        "note": "Known/unknown for both systems = membership in the HMM retained vocabulary; "
+                "training words with frequency <= k and all OOV words are treated as unknown.",
     }
     (out / "evaluation_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 

@@ -383,11 +383,31 @@ def main() -> None:
     parser.add_argument("--train", default="data/processed/train.tsv")
     parser.add_argument("--model", default="models/hmm_model.json")
     parser.add_argument("--reports", default="reports/hmm")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional best_config.json produced by validate_hmm; overrides --alpha/--k.",
+    )
     parser.add_argument("--alpha", type=float, default=0.1)
     parser.add_argument("--k", type=int, choices=[1, 2], default=1)
     args = parser.parse_args()
 
-    model = train_from_tsv(args.train, args.model, alpha=args.alpha, k=args.k)
+    alpha, k = args.alpha, args.k
+    if args.config:
+        config_path = Path(args.config)
+        if not config_path.is_file():
+            parser.error(f"Configuration file not found: {config_path}")
+        with config_path.open("r", encoding="utf-8") as handle:
+            selected = json.load(handle)
+        try:
+            alpha = float(selected["alpha"])
+            k = int(selected["k"])
+        except (KeyError, TypeError, ValueError) as exc:
+            parser.error(f"Invalid validation configuration in {config_path}: {exc}")
+        if k not in (1, 2) or not math.isfinite(alpha) or alpha <= 0:
+            parser.error(f"Invalid alpha/k values in {config_path}")
+
+    model = train_from_tsv(args.train, args.model, alpha=alpha, k=k)
     export_probability_tables(model, args.reports)
     print("HMM parameter estimation complete.")
     print(f"Training sentences: {model.sentence_count:,}")

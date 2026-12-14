@@ -159,11 +159,12 @@ class TestUnderflowDemonstration(unittest.TestCase):
             self.skipTest("No trained model available")
         
         # Create a long sentence (15+ words)
-        long_sentence = [
+        base_sentence = [
             "እኔ", "በትምህርት", "ቤት", "ውስጥ", "ተማሪዎች",
             "መጽሐፍ", "ያነባሉ", "እና", "ጽሑፍ", "ይጽፋሉ",
             "በየቀኑ", "በጣም", "በደንብ", "እና", "በትጋት"
         ]
+        long_sentence = base_sentence * 15  # 225 observations; deliberate numeric stress test.
         
         result = demonstrate_underflow_problem(self.decoder, long_sentence)
         

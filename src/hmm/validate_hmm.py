@@ -11,7 +11,6 @@ from src.viterbi_decoder import ViterbiDecoder
 
 ALPHAS = (1.0, 0.1, 0.01)
 KS = (1, 2)
-UNK_MODES = ("plain", "classes")  # single <UNK> vs surface-feature classes (optional extension)
 
 
 def decode_accuracy(decoder: ViterbiDecoder, sentences) -> dict:
@@ -50,19 +49,16 @@ def main() -> None:
     val = load_tsv_sentences(args.val)
 
     rows = []
-    for unk_mode in UNK_MODES:
-      for k in KS:
+    for k in KS:
         for alpha in ALPHAS:
-            model = build_model(train, alpha=alpha, k=k, unk_mode=unk_mode)
+            model = build_model(train, alpha=alpha, k=k)
             result = decode_accuracy(ViterbiDecoder(model), val)
             row = {
-                "unk_mode": unk_mode,
                 "alpha": alpha,
                 "k": k,
                 "train_sentences": model.sentence_count,
                 "tags": len(model.tags),
                 "retained_vocab": len(model.vocabulary),
-                "unk_symbols": len(model.unk_symbols),
                 "validation_tokens": result["tokens"],
                 "validation_unk_tokens": result["unknown_tokens"],
                 "validation_unk_rate": result["unknown_tokens"] / result["tokens"],
@@ -72,14 +68,14 @@ def main() -> None:
             }
             rows.append(row)
             print(
-                f"{unk_mode:7s} alpha={alpha:<5} k={k}  val acc={row['validation_accuracy']:.4f}  "
+                f"alpha={alpha:<5} k={k}  val acc={row['validation_accuracy']:.4f}  "
                 f"(known {row['validation_known_accuracy']:.4f}, "
                 f"unknown {row['validation_unknown_accuracy']:.4f}, "
                 f"UNK rate {row['validation_unk_rate']:.3%})"
             )
 
-    # Deterministic tie-break: higher accuracy, then simpler (plain) model, larger alpha, smaller k.
-    best = max(rows, key=lambda r: (r["validation_accuracy"], r["unk_mode"] == "plain", r["alpha"], -r["k"]))
+    # Deterministic tie-break: higher accuracy, then larger alpha, then smaller k.
+    best = max(rows, key=lambda r: (r["validation_accuracy"], r["alpha"], -r["k"]))
     for r in rows:
         r["selected"] = r is best
 
@@ -95,16 +91,15 @@ def main() -> None:
             {
                 "alpha": best["alpha"],
                 "k": best["k"],
-                "unk_mode": best["unk_mode"],
                 "selected_on": "validation",
                 "validation_accuracy": best["validation_accuracy"],
-                "grid": [{"unk_mode": r["unk_mode"], "alpha": r["alpha"], "k": r["k"], "validation_accuracy": r["validation_accuracy"]} for r in rows],
+                "grid": [{"alpha": r["alpha"], "k": r["k"], "validation_accuracy": r["validation_accuracy"]} for r in rows],
             },
             indent=2,
         ),
         encoding="utf-8",
     )
-    print(f"\nSelected on validation: unk_mode={best['unk_mode']}, alpha={best['alpha']}, k={best['k']} "
+    print(f"\nSelected on validation: alpha={best['alpha']}, k={best['k']} "
           f"(accuracy {best['validation_accuracy']:.4f})")
     print(f"Grid saved to {out}; best config saved to {args.best_config}")
 

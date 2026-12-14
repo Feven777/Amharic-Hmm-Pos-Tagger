@@ -1,283 +1,215 @@
-"""Viterbi algorithm for HMM-based POS tagging.
+"""From-scratch first-order HMM Viterbi decoder in log space.
 
-This module implements the Viterbi decoding algorithm for first-order Hidden Markov Models.
-Log probabilities are used throughout to prevent numerical underflow on longer sequences.
+NumPy is used only for the dynamic-programming arrays and argmax operations;
+all HMM probabilities and the Viterbi recurrence are implemented here.
 """
-
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
 from typing import List, Tuple
 
+import numpy as np
+
 from src.hmm.train_hmm import HMMModel
 
 
 @dataclass
 class ViterbiTrace:
-    """Stores complete Viterbi computation trace including intermediate values."""
+    """Full trace retained for the required hand-worked example."""
     words: List[str]
     tags: List[str]
     best_path: List[str]
     best_score: float
     viterbi_table: List[List[Tuple[str, float]]]
-    backpointer_table: List[List[Tuple[str, str]]]
-    
+    backpointer_table: List[List[Tuple[str, str | None]]]
+
 
 class ViterbiDecoder:
-    """Decodes word sequences to POS tags using the Viterbi algorithm.
-    
-    The algorithm finds the most likely tag sequence in five steps:
-    1. Initialize probabilities for the first word
-    2. Recursively compute best paths for each subsequent word
-    3. Track which previous tag led to each optimal state
-    4. Find the best final tag
-    5. Backtrack through saved pointers to recover the full sequence
-    
-    Uses log probabilities to avoid underflow on long sentences.
-    """
-    
+    """Decode a word sequence with a first-order HMM using log probabilities."""
+
     def __init__(self, model: HMMModel):
-        """Initialize the decoder with a trained HMM model.
-        
-        Args:
-            model: Trained HMM with initial, transition, and emission probabilities
-        """
         self.model = model
-        self.tags = model.tags
+        self.tags = list(model.tags)
+        if not self.tags:
+            raise ValueError("The HMM model has an empty tag inventory.")
+        self._tag_to_index = {tag: index for index, tag in enumerate(self.tags)}
         self.vocabulary = set(model.vocabulary)
         self.unk_token = "<UNK>"
-        
-        # Precompute log probabilities for better performance
+
         self.log_pi = {tag: math.log(prob) for tag, prob in model.pi.items()}
         self.log_transition = {
-            prev: {curr: math.log(prob) for curr, prob in transitions.items()}
-            for prev, transitions in model.transition.items()
+            previous: {
+                current: math.log(prob)
+                for current, prob in transitions.items()
+            }
+            for previous, transitions in model.transition.items()
         }
-    
+        # Matrix row = previous tag, column = current tag.
+        self._log_transition_matrix = np.asarray(
+            [
+                [self.log_transition[previous][current] for current in self.tags]
+                for previous in self.tags
+            ],
+            dtype=np.float64,
+        )
+        self._log_pi_vector = np.asarray(
+            [self.log_pi[tag] for tag in self.tags], dtype=np.float64
+        )
+
     def _map_word_to_vocabulary(self, word: str) -> str:
-        """Return the word if known, otherwise map to <UNK> token."""
         return word if word in self.vocabulary else self.unk_token
 
     def map_words(self, words: List[str]) -> Tuple[List[str], List[bool]]:
-    
-            mapped_words = [
-                self._map_word_to_vocabulary(word) for word in words
-            ]
+        mapped = [self._map_word_to_vocabulary(word) for word in words]
+        unknown_flags = [word not in self.vocabulary for word in words]
+        return mapped, unknown_flags
 
-            unknown_flags = [
-                word not in self.vocabulary for word in words
-            ]
+    def _emission_log_vector(self, mapped_word: str) -> np.ndarray:
+        return np.asarray(
+            [self.model.emission_log_probability(tag, mapped_word) for tag in self.tags],
+            dtype=np.float64,
+        )
 
-            return mapped_words, unknown_flags
-    
     def decode(self, words: List[str], trace: bool = False) -> List[str] | ViterbiTrace:
-        """Find the most likely POS tag sequence for the given words.
-        
-        Args:
-            words: Sentence as a list of words
-            trace: If True, return detailed computation trace instead of just tags
-            
-        Returns:
-            List of POS tags, or ViterbiTrace with all intermediate values if trace=True
+        """Return the maximum-joint-probability tag sequence.
+
+        Time complexity is O(n * |T|^2); DP and backpointer memory are
+        O(n * |T|). NumPy vectorizes each transition step without using an HMM
+        or POS-tagging library.
         """
         if not words:
-            return [] if not trace else ViterbiTrace([], [], [], -math.inf, [], [])
-        
-        # Map unknown words to <UNK>
-        mapped_words = [self._map_word_to_vocabulary(w) for w in words]
+            if not trace:
+                return []
+            return ViterbiTrace([], self.tags, [], -math.inf, [], [])
+
+        mapped_words, _ = self.map_words(words)
         n_steps = len(mapped_words)
         n_tags = len(self.tags)
-        
-        # Initialize dynamic programming tables
-        # viterbi[t][tag_idx] = best log probability of reaching this tag at time t
-        viterbi = [[float('-inf')] * n_tags for _ in range(n_steps)]
-        
-        # backpointer[t][tag_idx] = previous tag index that led to best path
-        backpointer = [[0] * n_tags for _ in range(n_steps)]
-        
-        # Optional trace storage for detailed analysis
-        viterbi_trace = [] if trace else None
-        backpointer_trace = [] if trace else None
-        
-        # Step 1: Initialize first time step
-        # Probability = P(tag) * P(first_word | tag)
-        word_0 = mapped_words[0]
-        init_step = []
-        for i, tag in enumerate(self.tags):
-            log_prob = (
-                self.log_pi[tag] + 
-                self.model.emission_log_probability(tag, word_0)
-            )
-            viterbi[0][i] = log_prob
-            if trace:
-                init_step.append((tag, log_prob))
-        
+
+        # V[i, t] stores the best log score for a path ending in tag t at i.
+        viterbi = np.full((n_steps, n_tags), -np.inf, dtype=np.float64)
+        backpointers = np.zeros((n_steps, n_tags), dtype=np.int32)
+
+        # Initialization: log(pi[t]) + log(B[t, w_1]).
+        viterbi[0] = self._log_pi_vector + self._emission_log_vector(mapped_words[0])
+
+        trace_viterbi: list[list[tuple[str, float]]] = []
+        trace_backpointers: list[list[tuple[str, str | None]]] = []
         if trace:
-            viterbi_trace.append(init_step)
-            backpointer_trace.append([(tag, None) for tag in self.tags])
-        
-        # Steps 2-3: For each remaining word, find the best previous tag
-        # that leads to each current tag
-        for t in range(1, n_steps):
-            word_t = mapped_words[t]
-            recursion_step = []
-            back_step = []
-            
-            for j, curr_tag in enumerate(self.tags):
-                # Emission probability for current word
-                log_emission = self.model.emission_log_probability(curr_tag, word_t)
-                
-                # Find which previous tag gives the best path
-                max_log_prob = float('-inf')
-                best_prev_idx = 0
-                
-                for i, prev_tag in enumerate(self.tags):
-                    # Total probability = previous_path * transition * emission
-                    # In log space: add instead of multiply
-                    log_prob = (
-                        viterbi[t-1][i] + 
-                        self.log_transition[prev_tag][curr_tag] + 
-                        log_emission
-                    )
-                    
-                    if log_prob > max_log_prob:
-                        max_log_prob = log_prob
-                        best_prev_idx = i
-                
-                viterbi[t][j] = max_log_prob
-                backpointer[t][j] = best_prev_idx
-                
-                if trace:
-                    recursion_step.append((curr_tag, max_log_prob))
-                    back_step.append((curr_tag, self.tags[best_prev_idx]))
-            
+            trace_viterbi.append(
+                [(tag, float(viterbi[0, i])) for i, tag in enumerate(self.tags)]
+            )
+            trace_backpointers.append([(tag, None) for tag in self.tags])
+
+        # Recursion: max over previous states, then add current emission.
+        tag_indices = np.arange(n_tags)
+        for position in range(1, n_steps):
+            transition_scores = viterbi[position - 1, :, np.newaxis] + self._log_transition_matrix
+            best_previous = np.argmax(transition_scores, axis=0)
+            best_transition_scores = transition_scores[best_previous, tag_indices]
+            emission_scores = self._emission_log_vector(mapped_words[position])
+            viterbi[position] = best_transition_scores + emission_scores
+            backpointers[position] = best_previous
+
             if trace:
-                viterbi_trace.append(recursion_step)
-                backpointer_trace.append(back_step)
-        
-        # Step 4: Find the best tag at the end of the sentence
-        final_scores = viterbi[n_steps - 1]
-        best_final_idx = max(range(n_tags), key=lambda i: final_scores[i])
-        best_score = final_scores[best_final_idx]
-        
-        # Step 5: Follow backpointers to reconstruct the best path
-        best_path = [0] * n_steps
-        best_path[n_steps - 1] = best_final_idx
-        
-        for t in range(n_steps - 1, 0, -1):
-            best_path[t - 1] = backpointer[t][best_path[t]]
-        
-        # Convert tag indices back to tag names
-        best_tags = [self.tags[idx] for idx in best_path]
-        
+                trace_viterbi.append(
+                    [(tag, float(viterbi[position, i])) for i, tag in enumerate(self.tags)]
+                )
+                trace_backpointers.append(
+                    [
+                        (tag, self.tags[int(backpointers[position, i])])
+                        for i, tag in enumerate(self.tags)
+                    ]
+                )
+
+        # Termination and backtracking.
+        final_index = int(np.argmax(viterbi[-1]))
+        best_score = float(viterbi[-1, final_index])
+        best_indices = [0] * n_steps
+        best_indices[-1] = final_index
+        for position in range(n_steps - 1, 0, -1):
+            best_indices[position - 1] = int(
+                backpointers[position, best_indices[position]]
+            )
+        best_tags = [self.tags[index] for index in best_indices]
+
         if trace:
             return ViterbiTrace(
-                words=words,
+                words=list(words),
                 tags=self.tags,
                 best_path=best_tags,
                 best_score=best_score,
-                viterbi_table=viterbi_trace,
-                backpointer_table=backpointer_trace
+                viterbi_table=trace_viterbi,
+                backpointer_table=trace_backpointers,
             )
-        
         return best_tags
-    
+
     def decode_with_scores(self, words: List[str]) -> Tuple[List[str], float]:
-        """Decode words and return both the tag sequence and its log probability.
-        
-        Args:
-            words: Sentence as a list of words
-            
-        Returns:
-            Tuple of (best_tag_sequence, log_probability)
-        """
         if not words:
-            return [], float('-inf')
-        
-        trace = self.decode(words, trace=True)
-        return trace.best_path, trace.best_score
+            return [], -math.inf
+        result = self.decode(words, trace=True)
+        assert isinstance(result, ViterbiTrace)
+        return result.best_path, result.best_score
 
 
-def demonstrate_underflow_problem(decoder: ViterbiDecoder, long_sentence: List[str]) -> dict:
-    """Show why standard probabilities fail on long sequences but log probabilities work.
-    
-    Computes the same path using both standard multiplication and log addition
-    to demonstrate that standard probabilities underflow to zero while log
-    probabilities remain numerically stable.
-    
-    Args:
-        decoder: Viterbi decoder instance
-        long_sentence: Sentence with at least 10 words
-        
-    Returns:
-        Dictionary with comparison results showing underflow position
-    """
+def demonstrate_underflow_problem(
+    decoder: ViterbiDecoder, long_sentence: List[str]
+) -> dict:
+    """Compare raw probability and log score for the actual Viterbi-best path."""
     if len(long_sentence) < 10:
-        raise ValueError("Demonstration requires a sentence with at least 10 words")
-    
-    model = decoder.model
-    mapped_words = [decoder._map_word_to_vocabulary(w) for w in long_sentence]
-    
-    # Compute using standard probabilities (will underflow)
-    standard_probs = []
-    # Use first tag as example for simplicity
-    first_word = mapped_words[0]
-    example_tag = model.tags[0]
-    
-    standard_prob = model.pi[example_tag] * model.emission_probability(example_tag, first_word)
-    standard_probs.append(standard_prob)
-    
-    # Keep multiplying for each word
-    prev_tag = example_tag
-    for i in range(1, len(mapped_words)):
-        word = mapped_words[i]
-        curr_tag = example_tag
-        
-        trans_prob = model.transition[prev_tag][curr_tag]
-        emit_prob = model.emission_probability(curr_tag, word)
-        standard_prob *= trans_prob * emit_prob
-        standard_probs.append(standard_prob)
-        
-        prev_tag = curr_tag
-    
-    # Compute using log probabilities (stays stable)
-    log_probs = []
-    log_prob = (
-        decoder.log_pi[example_tag] + 
-        model.emission_log_probability(example_tag, first_word)
+        raise ValueError("Demonstration requires a sentence with at least 10 words.")
+
+    mapped_words, _ = decoder.map_words(long_sentence)
+    best_tags, best_log_score = decoder.decode_with_scores(long_sentence)
+
+    raw_probability = decoder.model.pi[best_tags[0]] * decoder.model.emission_probability(
+        best_tags[0], mapped_words[0]
     )
-    log_probs.append(log_prob)
-    
-    prev_tag = example_tag
-    for i in range(1, len(mapped_words)):
-        word = mapped_words[i]
-        curr_tag = example_tag
-        
-        log_trans = decoder.log_transition[prev_tag][curr_tag]
-        log_emit = model.emission_log_probability(curr_tag, word)
-        log_prob += log_trans + log_emit
-        log_probs.append(log_prob)
-        
-        prev_tag = curr_tag
-    
-    # Find where standard probability becomes zero or infinity
-    underflow_position = None
-    for i, prob in enumerate(standard_probs):
-        if prob == 0.0 or not math.isfinite(prob):
-            underflow_position = i
-            break
-    
+    raw_probabilities = [raw_probability]
+
+    for index in range(1, len(mapped_words)):
+        previous_tag = best_tags[index - 1]
+        current_tag = best_tags[index]
+        raw_probability *= (
+            decoder.model.transition[previous_tag][current_tag]
+            * decoder.model.emission_probability(current_tag, mapped_words[index])
+        )
+        raw_probabilities.append(raw_probability)
+
+    log_probabilities = []
+    running_log_probability = decoder.log_pi[best_tags[0]] + decoder.model.emission_log_probability(
+        best_tags[0], mapped_words[0]
+    )
+    log_probabilities.append(running_log_probability)
+    for index in range(1, len(mapped_words)):
+        previous_tag = best_tags[index - 1]
+        current_tag = best_tags[index]
+        running_log_probability += (
+            decoder.log_transition[previous_tag][current_tag]
+            + decoder.model.emission_log_probability(current_tag, mapped_words[index])
+        )
+        log_probabilities.append(running_log_probability)
+
+    underflow_position = next(
+        (index for index, probability in enumerate(raw_probabilities) if probability == 0.0),
+        None,
+    )
     return {
         "sentence_length": len(long_sentence),
-        "standard_probabilities": standard_probs,
-        "log_probabilities": log_probs,
+        "best_tags": best_tags,
+        "raw_probabilities": raw_probabilities,
+        "standard_probabilities": raw_probabilities,
+        "log_probabilities": log_probabilities,
         "underflow_position": underflow_position,
-        "final_standard_prob": standard_probs[-1],
-        "final_log_prob": log_probs[-1],
-        "underflow_occurred": standard_probs[-1] == 0.0 or not math.isfinite(standard_probs[-1]),
+        "final_raw_probability": raw_probabilities[-1],
+        "final_standard_prob": raw_probabilities[-1],
+        "final_log_probability": best_log_score,
+        "final_log_prob": best_log_score,
+        "underflow_occurred": raw_probabilities[-1] == 0.0,
         "message": (
-            f"Standard probability underflowed to {standard_probs[-1]:.2e} "
-            f"while log probability remained stable at {log_probs[-1]:.4f}"
-        )
+            f"Raw Viterbi-path probability={raw_probabilities[-1]:.2e}; "
+            f"log score={best_log_score:.6f}; "
+            f"raw underflow={'yes' if raw_probabilities[-1] == 0.0 else 'no'}."
+        ),
     }

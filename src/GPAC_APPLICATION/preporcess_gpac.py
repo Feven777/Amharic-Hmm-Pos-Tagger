@@ -44,8 +44,8 @@ def is_usable(sentence: str) -> bool:
 def preprocess_gpac(
     input_file: str,
     output_file: str,
-    max_lines: int = 100,
-    max_sentences: int = 100,
+    max_lines: int = 10000,
+    max_sentences: int = 500,
 ) -> None:
 
     input_path = Path(input_file)
@@ -157,19 +157,19 @@ def main() -> None:
 
     parser.add_argument(
         "--output",
-        default="data/processed/gpac_100.txt",
+        default="data/processed/gpac_500.txt",
     )
 
     parser.add_argument(
         "--max-lines",
         type=int,
-        default=100,
+        default=10000,
     )
 
     parser.add_argument(
         "--max-sentences",
         type=int,
-        default=100,
+        default=500,
     )
 
     args = parser.parse_args()

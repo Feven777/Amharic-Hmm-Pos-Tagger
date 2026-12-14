@@ -624,6 +624,7 @@ def evaluate_manual(
     metrics, macro_f1, weighted_f1 = per_tag_metrics(
         gold_tags,
         predicted_tags,
+        labels=sorted(tagset),
     )
 
     # Known/unknown accuracy.
@@ -757,6 +758,7 @@ def evaluate_manual(
         gold_tags,
         predicted_tags,
         eval_dir,
+        labels=sorted(tagset),
     )
 
     (
@@ -879,7 +881,7 @@ def main() -> None:
 
     run_parser.add_argument(
         "--gpac",
-        default="data/processed/gpac_100.txt",
+        default="data/processed/gpac_500.txt",
     )
 
     run_parser.add_argument(
@@ -895,7 +897,7 @@ def main() -> None:
     run_parser.add_argument(
         "--n-sentences",
         type=int,
-        default=100,
+        default=500,
     )
 
     # PREPARE EVALUATION.
